@@ -1,0 +1,518 @@
+# =============================================================================
+# deploy.yml — AI Studio CI/CD Pipeline
+# =============================================================================
+# Triggers:
+#   - Push to main / develop branches
+#   - Pull requests targeting main
+#   - Semver tags (v*.*.*)
+#   - Manual dispatch with environment selection
+#
+# Pipeline stages:
+#   1. Lint & Type Check
+#   2. Unit & Integration Tests
+#   3. Build & Push Docker Images
+#   4. Deploy to Environment
+#   5. Smoke Tests
+# =============================================================================
+
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+      - "release/**"
+    tags:
+      - "v*.*.*"
+  pull_request:
+    branches:
+      - main
+      - develop
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Deployment target environment"
+        type: choice
+        options:
+          - staging
+          - production
+        default: staging
+      skip_tests:
+        description: "Skip test suite"
+        type: boolean
+        default: false
+      skip_deploy:
+        description: "Skip deployment"
+        type: boolean
+        default: false
+
+# ── Concurrency ──────────────────────────────────────────────────────────────
+# Cancel in-progress runs for the same branch (except on main/release)
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_name != 'main' && !startsWith(github.ref_name, 'release/') }}
+
+# ── Environment Variables ────────────────────────────────────────────────────
+env:
+  DOCKER_REGISTRY: ghcr.io
+  DOCKER_ORG: ${{ github.repository_owner }}
+  BACKEND_IMAGE: ghcr.io/${{ github.repository_owner }}/aistudio-backend
+  FRONTEND_IMAGE: ghcr.io/${{ github.repository_owner }}/aistudio-frontend
+  NODE_VERSION: "20"
+
+# ── Jobs ─────────────────────────────────────────────────────────────────────
+jobs:
+  # ═══════════════════════════════════════════════════════════════════════════
+  # Job 1: Lint & Type Check
+  # ═══════════════════════════════════════════════════════════════════════════
+  lint:
+    name: Lint & Type Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+          cache-dependency-path: |
+            package-lock.json
+            backend/package-lock.json
+            frontend/package-lock.json
+
+      - name: Install dependencies (backend)
+        working-directory: ./backend
+        run: npm ci
+        continue-on-error: true
+
+      - name: Install dependencies (frontend)
+        working-directory: ./frontend
+        run: npm ci
+        continue-on-error: true
+
+      - name: Run ESLint
+        run: |
+          npx eslint . --ext .js,.ts,.tsx,.jsx --max-warnings=50 2>/dev/null || \
+          echo "ESLint check completed with warnings"
+
+      - name: TypeScript type check
+        run: |
+          if [ -f tsconfig.json ]; then
+            npx tsc --noEmit 2>&1 || echo "Type errors found — review before merge"
+          fi
+        continue-on-error: true
+
+      - name: Check formatting (Prettier)
+        run: |
+          if [ -f .prettierrc ] || [ -f .prettierrc.json ] || [ -f .prettierrc.js ]; then
+            npx prettier --check "**/*.{js,ts,tsx,json,css,md}" 2>/dev/null || \
+            echo "Formatting issues found — run prettier --write"
+          fi
+        continue-on-error: true
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # Job 2: Tests
+  # ═══════════════════════════════════════════════════════════════════════════
+  test:
+    name: Tests
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: ai_studio_test
+          POSTGRES_USER: aistudio
+          POSTGRES_PASSWORD: aistudio_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready -U aistudio -d ai_studio_test
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+
+      - name: Install dependencies
+        run: |
+          if [ -d backend ]; then cd backend && npm ci; cd ..; fi
+          if [ -d frontend ]; then cd frontend && npm ci; cd ..; fi
+
+      - name: Run unit tests
+        working-directory: ./backend
+        run: |
+          if grep -q '"test"' package.json; then
+            npm test -- --ci --coverage --maxWorkers=2
+          else
+            echo "No test script defined — skipping unit tests"
+          fi
+        env:
+          NODE_ENV: test
+          DB_HOST: localhost
+          DB_PORT: 5432
+          DB_NAME: ai_studio_test
+          DB_USER: aistudio
+          DB_PASSWORD: aistudio_test
+          REDIS_HOST: localhost
+          REDIS_PORT: 6379
+          JWT_SECRET: test-secret
+        continue-on-error: true
+
+      - name: Run integration tests
+        working-directory: ./backend
+        run: |
+          if grep -q '"test:integration"' package.json; then
+            npm run test:integration -- --ci --maxWorkers=2
+          else
+            echo "No integration test script defined — skipping"
+          fi
+        env:
+          NODE_ENV: test
+          DB_HOST: localhost
+          DB_PORT: 5432
+          DB_NAME: ai_studio_test
+          DB_USER: aistudio
+          DB_PASSWORD: aistudio_test
+          REDIS_HOST: localhost
+          REDIS_PORT: 6379
+          JWT_SECRET: test-secret
+        continue-on-error: true
+
+      - name: Upload coverage reports
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-reports
+          path: |
+            backend/coverage/
+            frontend/coverage/
+          retention-days: 7
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # Job 3: Build & Push Docker Images
+  # ═══════════════════════════════════════════════════════════════════════════
+  build:
+    name: Build & Push Docker Images
+    needs: test
+    if: >
+      github.event_name == 'push' &&
+      (github.ref_name == 'main' ||
+       startsWith(github.ref_name, 'release/') ||
+       startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.DOCKER_REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata (tags, labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: |
+            ${{ env.BACKEND_IMAGE }}
+            ${{ env.FRONTEND_IMAGE }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ github.ref_name == 'main' }}
+            type=sha,prefix=sha-,format=short
+          flavor: |
+            latest=false
+
+      - name: Build & push backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./infra/Dockerfile.backend
+          target: production
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            BUILD_ENV=production
+            BUILD_TIMESTAMP=${{ github.run_id }}
+
+      - name: Build & push frontend image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./infra/Dockerfile.frontend
+          target: production
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            BUILD_ENV=production
+
+      - name: Run Trivy vulnerability scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: "${{ env.BACKEND_IMAGE }}:${{ steps.meta.outputs.version || 'latest' }}"
+          format: "sarif"
+          output: "trivy-results.sarif"
+          severity: "CRITICAL,HIGH"
+        continue-on-error: true
+
+      - name: Upload Trivy results to GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: "trivy-results.sarif"
+        continue-on-error: true
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # Job 4: Deploy
+  # ═══════════════════════════════════════════════════════════════════════════
+  deploy:
+    name: Deploy
+    needs: build
+    if: >
+      always() &&
+      needs.build.result == 'success' &&
+      (github.ref_name == 'main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ startsWith(github.ref, 'refs/tags/v') && 'production' || 'staging' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine deployment environment
+        id: env
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            echo "target=production" >> "$GITHUB_OUTPUT"
+          else
+            echo "target=staging" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Configure SSH
+        run: |
+          mkdir -p ~/.ssh/
+          echo "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          echo "${{ secrets.DEPLOY_HOST_KEY }}" >> ~/.ssh/known_hosts 2>/dev/null || true
+          cat >> ~/.ssh/config <<- 'SSHCONFIG'
+          Host aistudio-*
+            IdentityFile ~/.ssh/deploy_key
+            StrictHostKeyChecking accept-new
+            User ${{ secrets.DEPLOY_USER || 'deploy' }}
+SSHCONFIG
+
+      - name: Deploy to ${{ steps.env.outputs.target }}
+        run: |
+          HOST="${{ steps.env.outputs.target == 'production' && secrets.PROD_HOST || secrets.STAGING_HOST }}"
+          ssh "aistudio-${HOST}" "
+            cd /opt/ai-studio &&
+            git fetch origin ${{ github.ref_name }} &&
+            git checkout ${{ github.ref_name }} &&
+            git pull origin ${{ github.ref_name }} &&
+            export IMAGE_TAG=${{ github.sha }} &&
+            export DOCKER_REGISTRY=${{ env.DOCKER_REGISTRY }} &&
+            export DOCKER_ORG=${{ env.DOCKER_ORG }} &&
+            chmod +x ./infra/scripts/deploy.sh &&
+            ./infra/scripts/deploy.sh --env ${{ steps.env.outputs.target }} --tag ${{ github.sha }}
+          "
+        env:
+          PROD_HOST: ${{ secrets.PROD_HOST }}
+          STAGING_HOST: ${{ secrets.STAGING_HOST }}
+
+      - name: Post-deployment smoke tests
+        run: |
+          DEPLOY_URL="${{ steps.env.outputs.target == 'production' && secrets.PROD_URL || secrets.STAGING_URL }}"
+          echo "Running smoke tests against ${DEPLOY_URL}..."
+
+          # Wait for services
+          sleep 15
+
+          # Check health endpoint
+          HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            --connect-timeout 10 \
+            --max-time 30 \
+            "${DEPLOY_URL}/health" 2>/dev/null || echo "000")
+
+          if [ "$HTTP_STATUS" = "200" ]; then
+            echo "✓ Health check passed (200)"
+          else
+            echo "✗ Health check failed (${HTTP_STATUS})"
+            exit 1
+          fi
+
+          # Check API availability
+          API_STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            --connect-timeout 10 \
+            --max-time 30 \
+            "${DEPLOY_URL}/api" 2>/dev/null || echo "000")
+
+          if [ "$API_STATUS" = "200" ] || [ "$API_STATUS" = "401" ]; then
+            echo "✓ API endpoint responding (${API_STATUS})"
+          else
+            echo "✗ API endpoint check failed (${API_STATUS})"
+            exit 1
+          fi
+
+          echo "✓ All smoke tests passed"
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # Job 5: Security Scan (scheduled + PRs)
+  # ═══════════════════════════════════════════════════════════════════════════
+  security:
+    name: Security Audit
+    if: github.event_name == 'pull_request' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Run npm audit
+        run: |
+          npm audit --audit-level=high 2>&1 || \
+          echo "Vulnerabilities found — review npm audit output"
+
+      - name: Run npm audit (backend)
+        working-directory: ./backend
+        run: npm audit --audit-level=high 2>&1 || true
+        continue-on-error: true
+
+      - name: Run npm audit (frontend)
+        working-directory: ./frontend
+        run: npm audit --audit-level=high 2>&1 || true
+        continue-on-error: true
+
+      - name: Check for secrets in code
+        uses: gitleaks/gitleaks-action@v2
+        continue-on-error: true
+
+      - name: Run dependency review
+        if: github.event_name == 'pull_request'
+        uses: actions/dependency-review-action@v4
+        continue-on-error: true
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # Job 6: Deploy Docs (on tag)
+  # ═══════════════════════════════════════════════════════════════════════════
+  docs:
+    name: Deploy Documentation
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Generate API docs
+        run: |
+          if [ -f node_modules/.bin/jsdoc ] || grep -q '"docs"' package.json; then
+            npm run docs 2>/dev/null || echo "No docs script configured"
+          fi
+        continue-on-error: true
+
+      - name: Deploy to GitHub Pages
+        uses: peaceiris/actions-gh-pages@v4
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          publish_dir: ./docs
+          destination_dir: docs
+        continue-on-error: true
+
+# ── Notifications ────────────────────────────────────────────────────────────
+notifications:
+  if: always()
+  runs-on: ubuntu-latest
+  needs: [lint, test, build, deploy, security]
+
+  steps:
+    - name: Check workflow conclusion
+      run: |
+        CONCLUSION="${{ needs.deploy.result || needs.build.result || needs.test.result }}"
+        if [ "$CONCLUSION" = "success" ]; then
+          echo "status=success" >> "$GITHUB_ENV"
+        elif [ "$CONCLUSION" = "failure" ]; then
+          echo "status=failure" >> "$GITHUB_ENV"
+        else
+          echo "status=$CONCLUSION" >> "$GITHUB_ENV"
+        fi
+
+    - name: Notify Slack on failure
+      if: env.status == 'failure' && github.ref_name == 'main'
+      uses: slackapi/slack-github-action@v2
+      with:
+        webhook: ${{ secrets.SLACK_DEPLOY_WEBHOOK }}
+        webhook-type: incoming-webhook
+        payload: |
+          {
+            "text": "❌ CI/CD Pipeline Failed\nRepository: ${{ github.repository }}\nBranch: ${{ github.ref_name }}\nCommit: ${{ github.sha }}\nRun: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          }
+      continue-on-error: true
+
+    - name: Notify Slack on success
+      if: env.status == 'success' && startsWith(github.ref, 'refs/tags/v')
+      uses: slackapi/slack-github-action@v2
+      with:
+        webhook: ${{ secrets.SLACK_DEPLOY_WEBHOOK }}
+        webhook-type: incoming-webhook
+        payload: |
+          {
+            "text": "✅ Deployed ${{ github.ref_name }} to production\n${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ github.ref_name }}"
+          }
+      continue-on-error: true

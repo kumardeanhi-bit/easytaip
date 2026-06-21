@@ -1,0 +1,145 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AI Studio Cron Jobs",
+  "description": "Scheduled job definitions for the AI Studio platform. Jobs are executed by the cron container via the system dcron daemon.",
+  "version": "1.0.0",
+  "timezone": "UTC",
+
+  "jobs": [
+    {
+      "id": "process-generation-queue",
+      "name": "Hourly: Generation Queue Processor",
+      "description": "Processes pending AI generation requests queued by the backend. Pulls from the Redis queue and submits to configured AI model providers (OpenAI, Anthropic, local models). Retries failed jobs up to 3 times before dead-lettering.",
+      "schedule": "0 * * * *",
+      "schedule_human": "At the start of every hour",
+      "command": "/scripts/process-generation-queue.sh",
+      "script": "process-generation-queue.sh",
+      "timeout_seconds": 1800,
+      "max_retries": 3,
+      "retry_delay_seconds": 60,
+      "environment": {
+        "QUEUE_BATCH_SIZE": "10",
+        "PROCESSING_TIMEOUT_MS": "600000",
+        "DEAD_LETTER_ENABLED": "true",
+        "METRICS_ENABLED": "true"
+      },
+      "alerts": {
+        "on_failure": true,
+        "on_slow_execution_threshold_ms": 300000
+      },
+      "tags": ["generation", "queue", "ai", "critical"]
+    },
+    {
+      "id": "cleanup-expired-media",
+      "name": "Daily: Expired Media Cleanup",
+      "description": "Removes media files (images, audio, video) that have exceeded their retention period. Scans the uploads directory and database for orphaned records. Generates a cleanup report and optionally archives deleted files to cold storage before removal.",
+      "schedule": "0 3 * * *",
+      "schedule_human": "Daily at 3:00 AM UTC",
+      "command": "/scripts/cleanup-expired-media.sh",
+      "script": "cleanup-expired-media.sh",
+      "timeout_seconds": 3600,
+      "max_retries": 2,
+      "environment": {
+        "MEDIA_RETENTION_DAYS": "90",
+        "ORPHAN_CLEANUP": "true",
+        "ARCHIVE_BEFORE_DELETE": "true",
+        "ARCHIVE_BUCKET": "ai-studio-media-archive",
+        "DRY_RUN": "false",
+        "REPORT_PATH": "/tmp/cleanup-report.json"
+      },
+      "alerts": {
+        "on_failure": true
+      },
+      "tags": ["maintenance", "storage", "cleanup"]
+    },
+    {
+      "id": "generate-usage-summary",
+      "name": "Daily: Usage Summary",
+      "description": "Aggregates usage metrics from the previous day: active users, generation count, tokens consumed, API costs, storage usage, and error rates. Appends to the daily usage log and posts a digest to the #ops channel if configured.",
+      "schedule": "0 4 * * *",
+      "schedule_human": "Daily at 4:00 AM UTC",
+      "command": "/scripts/generate-usage-summary.sh",
+      "script": "generate-usage-summary.sh",
+      "timeout_seconds": 600,
+      "environment": {
+        "REPORT_DATE": "yesterday",
+        "OUTPUT_FORMAT": "json",
+        "SLACK_WEBHOOK_ENABLED": "true",
+        "SLACK_WEBHOOK_URL": "${SLACK_OPS_WEBHOOK}",
+        "INCLUDE_COST_ESTIMATES": "true",
+        "COST_PER_1K_TOKENS": "0.002",
+        "COST_PER_1K_IMAGES": "0.020"
+      },
+      "alerts": {
+        "on_spike_threshold_percent": 200
+      },
+      "tags": ["analytics", "reporting", "operations"]
+    },
+    {
+      "id": "generate-analytics-report",
+      "name": "Weekly: Analytics Report",
+      "description": "Generates a comprehensive weekly analytics report covering: user growth, feature adoption rates, generation quality metrics, system performance (p50/p95/p99 latency), error breakdown, cost analysis, and storage trends. Emailed to stakeholders and posted to the #analytics Slack channel.",
+      "schedule": "0 5 * * 1",
+      "schedule_human": "Every Monday at 5:00 AM UTC",
+      "command": "/scripts/generate-analytics-report.sh",
+      "script": "generate-analytics-report.sh",
+      "timeout_seconds": 1800,
+      "max_retries": 1,
+      "environment": {
+        "REPORT_WEEK_OFFSET": "1",
+        "OUTPUT_DIR": "/tmp/analytics",
+        "FORMATS": "json,html,csv",
+        "SEND_EMAIL": "true",
+        "EMAIL_RECIPIENTS": "ops@aistudio.dev,product@aistudio.dev",
+        "SLACK_CHANNEL": "#analytics",
+        "SLACK_WEBHOOK_URL": "${SLACK_ANALYTICS_WEBHOOK}"
+      },
+      "alerts": {
+        "on_failure": true
+      },
+      "tags": ["analytics", "reporting", "weekly", "stakeholders"]
+    },
+    {
+      "id": "check-model-updates",
+      "name": "Weekly: Model Update Check",
+      "description": "Checks for new model versions available from configured AI providers (OpenAI, Anthropic, HuggingFace, local Ollama instances). Compares against currently active version pins. If newer versions are available, tags them for review in a pending-updates queue and notifies the ML team.",
+      "schedule": "0 6 * * 0",
+      "schedule_human": "Every Sunday at 6:00 AM UTC",
+      "command": "/scripts/check-model-updates.sh",
+      "script": "check-model-updates.sh",
+      "timeout_seconds": 900,
+      "max_retries": 2,
+      "retry_delay_seconds": 300,
+      "environment": {
+        "PROVIDERS": "openai,anthropic,huggingface,ollama",
+        "OPENAI_MODELS_URL": "https://api.openai.com/v1/models",
+        "ANTHROPIC_MODELS_URL": "https://api.anthropic.com/v1/models",
+        "HUGGINGFACE_API_URL": "https://huggingface.co/api/models",
+        "OLLAMA_HOST": "http://ollama:11434",
+        "AUTO_UPDATE_MINOR": "true",
+        "AUTO_UPDATE_PATCH": "true",
+        "REQUIRE_APPROVAL_MAJOR": "true",
+        "NOTIFY_SLACK": "true",
+        "SLACK_CHANNEL": "#ml-team",
+        "SLACK_WEBHOOK_URL": "${SLACK_ML_WEBHOOK}",
+        "PENDING_UPDATES_FILE": "/tmp/pending-model-updates.json"
+      },
+      "alerts": {
+        "on_failure": true
+      },
+      "tags": ["models", "ml", "updates", "weekly"]
+    }
+  ],
+
+  "global": {
+    "default_environment": {
+      "NODE_ENV": "production",
+      "BACKEND_URL": "http://backend:3000"
+    },
+    "on_failure_hook": "/scripts/alert-on-failure.sh",
+    "log_level": "info",
+    "prometheus_metrics_port": 9091,
+    "lock_dir": "/tmp/cron-locks",
+    "use_file_locks": true
+  }
+}
